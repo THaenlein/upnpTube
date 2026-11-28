@@ -39,6 +39,17 @@ Create and start the Docker image:
     cd upnpTube
     podman compose up [--detach]
 
+### Renderers without SSDP
+
+Some devices (for example the Panasonic ALL3 / Qualcomm AllPlay module) serve
+their UPnP description over HTTP but never announce themselves over SSDP. Add
+their description URLs to `EXTRA_RENDERERS`, separated by commas or newlines:
+
+    EXTRA_RENDERERS=http://192.168.178.51:2870/dmr.xml upnpTube
+
+Configured renderers are pinned and are not removed when SSDP is silent. Use a
+DHCP reservation so the URL stays valid.
+
 ### Firewall
 
 The YouTube app fetches the DIAL device description and sends commands to the

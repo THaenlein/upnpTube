@@ -7,4 +7,8 @@ services:
       context: './'  # folder containing the Dockerfile
     volumes:
       - '/etc/localtime:/etc/localtime:ro'  # I prefer doing it that way, don't judge
+    environment:
+      # Panasonic ALL3 serves dmr.xml over HTTP but never advertises over SSDP.
+      # Use a DHCP reservation so this URL stays valid.
+      EXTRA_RENDERERS: 'http://192.168.178.51:2870/dmr.xml'
     restart: unless-stopped

@@ -24,21 +24,27 @@ if (!Object.getOwnPropertyDescriptor(YouTubeApp.prototype, 'additionalData')) {
     });
 }
 
-// The pinned receiver advertises the same lounge device ID on every host.
-// YouTube's lounge then has two screens with one identity, and the sender can
-// drop the session after a few seconds. Derive a stable valid UUID per host.
-const announcementId = crypto.createHash('sha1').update(os.hostname()).digest('hex');
-const SCREEN_UID = [
-    announcementId.slice(0, 8),
-    announcementId.slice(8, 12),
-    '5' + announcementId.slice(13, 16),
-    '8' + announcementId.slice(17, 20),
-    announcementId.slice(20, 32)
-].join('-');
+// The pinned receiver advertises one hard-coded lounge device ID. Give every
+// renderer its own stable UUID, otherwise the YouTube app merges the identities
+// (and the cached names) of renderers running on the same host.
+function deriveLoungeId(seed) {
+    const hash = crypto.createHash('sha1').update(seed).digest('hex');
+    return [
+        hash.slice(0, 8),
+        hash.slice(8, 12),
+        '5' + hash.slice(13, 16),
+        '8' + hash.slice(17, 20),
+        hash.slice(20, 32)
+    ].join('-');
+}
+
+const HOST_UID = deriveLoungeId(os.hostname());
 const getAnnouncementTemplate = YouTubeApp.prototype._getAnnouncementTemplate;
 YouTubeApp.prototype._getAnnouncementTemplate = function() {
     const template = getAnnouncementTemplate.call(this);
-    template.id = SCREEN_UID;
+    template.id = (this.player && this.player.loungeId) || HOST_UID;
+    template.name = this.screenName;
+    console.log(`[${this.screenName}]: Lounge id ${template.id}`);
     return template;
 };
 
@@ -47,6 +53,10 @@ const YTCR_BASE_PORT = 3000;
 
 // Use port 800n for the HTTPS->HTTP proxying of the media
 const PROXY_BASE_PORT = 8000;
+
+// How long to wait before retrying a renderer whose device description did not
+// answer. Configured renderers can be unreachable when upnpTube starts.
+const SETUP_RETRY_DELAY = 60000;
 
 // How often the media proxy follows a redirect from googlevideo before it
 // gives up on one attempt (the chains are routinely two to three hops long),
@@ -230,8 +240,6 @@ function followMediaRedirects(url, family, hops, redirectsLeft, callback, settle
     request.on('error', finish);
 }
 
-// TODO Does this clean up nicely? YTCR instance disappear from the menu in the youtube app? Port freed etc?
-
 /**
  * Class controlling a single upnp media renderer.
  * It implements yt-cast-receiver.Player so that it can receive and translate casts from YouTube.
@@ -245,6 +253,7 @@ class Renderer extends Ytcr.Player {
 
         console.log("Creating new renderer: " + location);
         this.location = location;
+        this.loungeId = deriveLoungeId(`${os.hostname()}|${location}`);
         this.index = index;
         this.timeout = timeout;
         this.httpServer = null;
@@ -254,6 +263,9 @@ class Renderer extends Ytcr.Player {
         this.volume = null;
         this.position = 0;
         this.duration = 0;
+        this.disposed = false;
+        this.setupRetryTimer = null;
+        this.disposalPromise = null;
         this.refresh();
 
         // Instantiate the mediarender client
@@ -264,47 +276,56 @@ class Renderer extends Ytcr.Player {
 
         // Get device details
         const obj = this;
-        this.client.getDeviceDescription(function(err, description) {
-            if (err) {
-                console.log("Failed to get device description from " + obj.location);
-                return;
-            }
+        const setup = function() {
+            obj.client.getDeviceDescription(function(err, description) {
+                // The renderer may have been removed before the description
+                // arrived. Do not start a cast receiver for a forgotten device.
+                if (obj.disposed) return;
 
-            // Create a friendly string from the above, which we will name the YouTube cast receiver
-            // e.g. "Living Room (Pure Jongo A2)"
-            const friendlyName = description.friendlyName;
-            const manufacturer = description.manufacturer;
-            const modelName = description.modelName;
-            obj.friendlyName = `🔊 ${friendlyName} (${manufacturer} ${modelName})`;
-            console.log(`[${obj.friendlyName}]: New renderer created, timeout ${obj.timeout}`);
+                if (err) {
+                    console.log("Failed to get device description from " + obj.location + ", retrying");
+                    obj.setupRetryTimer = setTimeout(setup, SETUP_RETRY_DELAY);
+                    return;
+                }
 
-            // TODO Select audio or video according to the capabilities of the renderer
-            // obj.client.getSupportedProtocols( function(error, protocols) {
-            //     if(err) {
-            //         console.log(`[${obj.friendlyName}]: getSupportedProtocols error:`);
-            //         console.log(err);
-            //     } else {
-            //         console.log(`[${obj.friendlyName}]: getSupportedProtocols:`);
-            //         console.log(protocols);
-            //     }
-            // });
+                // Create a friendly string from the above, which we will name the YouTube cast receiver
+                // e.g. "Living Room (Pure Jongo A2)"
+                const friendlyName = description.friendlyName;
+                const manufacturer = description.manufacturer;
+                const modelName = description.modelName;
+                obj.friendlyName = `🔊 ${friendlyName} (${manufacturer} ${modelName})`;
+                console.log(`[${obj.friendlyName}]: New renderer created, timeout ${obj.timeout}`);
 
-            // Create a youtube cast receiver
-            const dialAddress = localAddressFor(new URL(obj.location).hostname);
-            const options = {port: YTCR_BASE_PORT + obj.index,
-                             friendlyName: obj.friendlyName,
-                             manufacturer: description.manufacturer,
-                             modelName: description.modelName,
-                             bindToAddresses: dialAddress ? [dialAddress] : undefined}; 
-            obj.ytcr = Ytcr.instance(obj, options);
-            obj.ytcr.start();
+                // TODO Select audio or video according to the capabilities of the renderer
+                // obj.client.getSupportedProtocols( function(error, protocols) {
+                //     if(err) {
+                //         console.log(`[${obj.friendlyName}]: getSupportedProtocols error:`);
+                //         console.log(err);
+                //     } else {
+                //         console.log(`[${obj.friendlyName}]: getSupportedProtocols:`);
+                //         console.log(protocols);
+                //     }
+                // });
 
-            obj.ytcr.setDebug(true);
-            obj.ytcr.on('connected', client => {
-                console.log(`Connected to ${client.name}`);
-                console.log(`${client}`);
+                // Create a youtube cast receiver
+                const dialAddress = localAddressFor(new URL(obj.location).hostname);
+                const options = {port: YTCR_BASE_PORT + obj.index,
+                                 screenName: obj.friendlyName,
+                                 friendlyName: obj.friendlyName,
+                                 manufacturer: description.manufacturer,
+                                 modelName: description.modelName,
+                                 bindToAddresses: dialAddress ? [dialAddress] : undefined}; 
+                obj.ytcr = Ytcr.instance(obj, options);
+                obj.ytcr.start();
+
+                obj.ytcr.setDebug(true);
+                obj.ytcr.on('connected', client => {
+                    console.log(`Connected to ${client.name}`);
+                    console.log(`${client}`);
+                });
             });
-        });
+        };
+        setup();
     }
 
     refresh() {
@@ -321,6 +342,67 @@ class Renderer extends Ytcr.Player {
         if (this.lastSeenTime + this.timeout < now) return true;
 
         return false;
+    }
+
+    /**
+     * Point this renderer at a new LOCATION without creating a second cast
+     * receiver. A device can change its description URL between announcements
+     * while keeping the same UDN.
+     */
+    updateLocation(location) {
+        if (location === this.location) return;
+
+        console.log(`[${this.friendlyName || this.location}]: Location changed from ${this.location} to ${location}`);
+        this.location = location;
+        this.client = new MediaRendererClient(location);
+    }
+
+    /**
+     * Stop the cast receiver and stream server owned by this renderer.
+     *
+     * The YouTube app lists DIAL servers, so a receiver that keeps running
+     * after its renderer is removed makes the same physical device appear
+     * again on every re-announcement. Removal must always call dispose().
+     */
+    dispose() {
+        if (this.disposed) return this.disposalPromise || Promise.resolve();
+        this.disposed = true;
+
+        const name = this.friendlyName || this.location;
+        console.log(`[${name}]: Disposing renderer`);
+
+        if (this.setupRetryTimer) {
+            clearTimeout(this.setupRetryTimer);
+            this.setupRetryTimer = null;
+        }
+
+        if (this.stream && this.stream.upstream) {
+            this.stream.upstream.destroy();
+        }
+        this.stream = null;
+        this.playGeneration += 1;
+
+        const stopped = [];
+
+        if (this.streamServer) {
+            const server = this.streamServer;
+            this.streamServer = null;
+            stopped.push(new Promise(resolve => {
+                server.close(() => resolve());
+                if (server.closeAllConnections) server.closeAllConnections();
+            }));
+        }
+
+        if (this.ytcr) {
+            const ytcr = this.ytcr;
+            this.ytcr = null;
+            stopped.push(Promise.resolve(ytcr.stop()).catch(err => {
+                console.log(`[${name}]: Error stopping cast receiver: ${err.message}`);
+            }));
+        }
+
+        this.disposalPromise = Promise.all(stopped);
+        return this.disposalPromise;
     }
 
     /**

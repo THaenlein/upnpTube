@@ -48,6 +48,68 @@ YouTubeApp.prototype._getAnnouncementTemplate = function() {
     return template;
 };
 
+// The pinned receiver stops the player on every remoteDisconnected command. A
+// phone that locks is dropped from the lounge as an *implicit* disconnect, so
+// playback stops even though the user never stopped casting. A real receiver
+// keeps playing through an implicit disconnect and only stops when the user
+// ends the cast explicitly. The lounge marks the difference in the
+// connectionEventDetails.ui flag of the loungeStatus message (newer
+// yt-cast-receiver versions use the same signal), so record explicit
+// disconnects and ignore everything else.
+function loungeConnectionEvent(data) {
+    if (!data || typeof data.connectionEventDetails !== 'string') return null;
+
+    let details;
+    try {
+        details = JSON.parse(data.connectionEventDetails);
+    } catch (err) {
+        return null;
+    }
+    if (!details || !details.deviceId) return null;
+
+    let devices;
+    try {
+        devices = JSON.parse(data.devices || '[]');
+    } catch (err) {
+        devices = [];
+    }
+
+    return {
+        deviceId: details.deviceId,
+        connected: Array.isArray(devices) && devices.some(device => device && device.id === details.deviceId),
+        explicit: details.ui === 'true'
+    };
+}
+
+const handleCmd = YouTubeApp.prototype._handleCmd;
+YouTubeApp.prototype._handleCmd = async function(cmd) {
+    if (!this.explicitDisconnects) this.explicitDisconnects = new Map();
+
+    if (cmd.name === 'loungeStatus') {
+        const event = loungeConnectionEvent(cmd.data);
+        if (event) {
+            if (event.connected) this.explicitDisconnects.delete(event.deviceId);
+            else this.explicitDisconnects.set(event.deviceId, event.explicit);
+        }
+    } else if (cmd.name === 'remoteDisconnected') {
+        const sender = Array.isArray(cmd.data) ? cmd.data[0] : cmd.data;
+        const senderId = sender && sender.id;
+        const explicit = senderId ? this.explicitDisconnects.get(senderId) : false;
+        if (senderId) this.explicitDisconnects.delete(senderId);
+
+        if (explicit !== true) {
+            // Keep the command bookkeeping of the receiver in sync even though
+            // this command is not passed on to it.
+            const code = parseInt(cmd.code, 10);
+            if (Number.isFinite(code) && code > this.cmdCode) this.cmdCode = code;
+            console.log(`[${this.screenName}]: Sender ${senderId || '(unknown)'} disconnected implicitly, keeping playback`);
+            return;
+        }
+    }
+
+    return handleCmd.call(this, cmd);
+};
+
 // Use ports 3000, 3001, 3002 etc for successive YTCRs
 const YTCR_BASE_PORT = 3000;
 

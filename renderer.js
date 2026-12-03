@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import YouTubeCastReceiver, {
     Player,
+    PLAYER_STATUSES,
     RESET_PLAYER_ON_DISCONNECT_POLICIES
 } from 'yt-cast-receiver';
 import { RendererDataStore } from './dataStore.js';
@@ -244,14 +245,24 @@ class Renderer extends Player {
         this.disposed = false;
         this.setupRetryTimer = null;
         this.disposalPromise = null;
+        this.expectStop = false;
+        this.expectStopTimer = null;
+        this.transportStoppedHandler = () => this.handleTransportStopped();
+        this.transportErrorHandler = err => {
+            console.log(`[${this.friendlyName || this.location}]: Renderer event error: ${err.message}`);
+        };
 
         // Each renderer gets its own store so screen identities and cached
         // settings from one receiver never leak into another.
         this.dataStore = new RendererDataStore(DATA_DIR, identity);
         this.refresh();
 
-        // Instantiate the mediarender client
+        // Instantiate the mediarender client. The AVTransport subscription
+        // that reports the end of a track is set up once the device has
+        // answered, so a renderer that is not reachable at startup can still
+        // be subscribed after setup succeeds.
         this.client = new MediaRendererClient(location);
+        this.client.on('error', this.transportErrorHandler);
 
         // No errors so far
         this.error = false
@@ -277,6 +288,8 @@ class Renderer extends Player {
                 const modelName = description.modelName;
                 obj.friendlyName = `🔊 ${friendlyName} (${manufacturer} ${modelName})`;
                 console.log(`[${obj.friendlyName}]: New renderer created, timeout ${obj.timeout}`);
+
+                obj.watchTransportStopped();
 
                 // Create a youtube cast receiver. bindToAddresses keeps DIAL on
                 // the interface that can reach this renderer; the YouTube app
@@ -350,7 +363,97 @@ class Renderer extends Player {
 
         console.log(`[${this.friendlyName || this.location}]: Location changed from ${this.location} to ${location}`);
         this.location = location;
+        this.client.removeListener('stopped', this.transportStoppedHandler);
         this.client = new MediaRendererClient(location);
+        this.client.on('error', this.transportErrorHandler);
+        this.watchTransportStopped();
+    }
+
+    /**
+     * Subscribe to AVTransport state once the device is known to be reachable.
+     * MediaRendererClient subscribes when the first media event listener is
+     * added; adding it here means a slow renderer does not lose its
+     * subscription permanently when the first attempt fails.
+     */
+    watchTransportStopped() {
+        if (this.client.listenerCount('stopped') === 0) {
+            this.client.on('stopped', this.transportStoppedHandler);
+        }
+    }
+
+    /**
+     * Mark the STOPPED event that the next client.stop() will produce as
+     * expected. Without this, stopping for the sender or loading the next
+     * track would be mistaken for a finished track and skip another one.
+     */
+    expectTransportStop() {
+        if (this.disposed) return;
+
+        this.expectStop = true;
+        if (this.expectStopTimer) clearTimeout(this.expectStopTimer);
+        this.expectStopTimer = setTimeout(() => {
+            this.expectStop = false;
+            this.expectStopTimer = null;
+        }, 10000);
+        this.expectStopTimer.unref();
+    }
+
+    /**
+     * Advance the queue when the renderer reports that playback has ended.
+     *
+     * The YouTube sender extrapolates its progress display from the last
+     * position it was sent; it does not ask for the next video itself. When
+     * the renderer reaches STOPPED naturally, playing the next queued video
+     * here is what keeps a playlist moving.
+     */
+    handleTransportStopped() {
+        if (this.disposed) return;
+
+        if (this.expectStop) {
+            this.expectStop = false;
+            if (this.expectStopTimer) {
+                clearTimeout(this.expectStopTimer);
+                this.expectStopTimer = null;
+            }
+            return;
+        }
+
+        if (this.status !== PLAYER_STATUSES.PLAYING) return;
+
+        // A renderer can report STOPPED more than once for one end of track.
+        // Advance at most once per stream.
+        const stream = this.stream;
+        if (!stream || stream.ended) return;
+        stream.ended = true;
+
+        console.log(`[${this.friendlyName}]: Playback ended, advancing to next video`);
+        this.advanceToNext(stream, 0);
+    }
+
+    /**
+     * Play the next queued video, retrying if the queue was being refreshed.
+     * Player.next() ignores the request while the queue is updating; a retry
+     * keeps the end of a track from being lost to that overlap.
+     */
+    advanceToNext(stream, attempt) {
+        if (this.disposed || this.status !== PLAYER_STATUSES.PLAYING || this.stream !== stream) return;
+
+        this.next().then(advanced => {
+            if (advanced || this.disposed) return;
+
+            // Still PLAYING and the same stream means the queue was updating.
+            // A stopped status or a new stream means next() was handled.
+            if (this.status !== PLAYER_STATUSES.PLAYING || this.stream !== stream) return;
+            if (attempt >= 3) {
+                console.log(`[${this.friendlyName}]: Queue still updating, not advancing`);
+                return;
+            }
+
+            const timer = setTimeout(() => this.advanceToNext(stream, attempt + 1), 1000);
+            timer.unref();
+        }).catch(err => {
+            console.log(`[${this.friendlyName}]: Unable to advance to next video: ${err.message}`);
+        });
     }
 
     /**
@@ -370,6 +473,18 @@ class Renderer extends Player {
         if (this.setupRetryTimer) {
             clearTimeout(this.setupRetryTimer);
             this.setupRetryTimer = null;
+        }
+
+        if (this.expectStopTimer) {
+            clearTimeout(this.expectStopTimer);
+            this.expectStopTimer = null;
+        }
+
+        if (this.client) {
+            // Removing the stopped listener unsubscribes. Keep the error
+            // listener attached so a failed UNSUBSCRIBE cannot crash the
+            // process from a client we no longer track.
+            this.client.removeListener('stopped', this.transportStoppedHandler);
         }
 
         if (this.stream && this.stream.upstream) {
@@ -896,6 +1011,11 @@ class Renderer extends Player {
     async doStop() {
         console.log(`[${this.friendlyName}]: Stop`);
 
+        // When the renderer has already reached STOPPED at the end of a track,
+        // asking it to stop again would produce no state change (and possibly
+        // no event). next() would otherwise leave an expected stop pending.
+        const alreadyStopped = Boolean(this.stream && this.stream.ended);
+
         if (this.stream && this.stream.upstream) {
             this.stream.upstream.destroy();
             this.stream.upstream = null;
@@ -903,10 +1023,22 @@ class Renderer extends Player {
         this.stream = null;
         this.playGeneration += 1;
 
+        if (alreadyStopped) {
+            console.log(`[${this.friendlyName}]: Renderer already stopped at end of track`);
+            return true;
+        }
+
+        this.expectTransportStop();
+
         const obj = this;
         return new Promise(resolve => {
             obj.client.stop(function(err) {
                 if (err) {
+                    obj.expectStop = false;
+                    if (obj.expectStopTimer) {
+                        clearTimeout(obj.expectStopTimer);
+                        obj.expectStopTimer = null;
+                    }
                     console.log(`[${obj.friendlyName}]: Stop error:`);
                     console.log(err);
                     resolve(false);

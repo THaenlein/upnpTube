@@ -1,8 +1,8 @@
 // SSDP discovery
 // (The "node-ssdp" module does not receive notifications outside of a search)
 
-const dgram = require('dgram'); // dgram is UDP
-const EventEmitter = require( 'events' );
+import dgram from 'node:dgram'; // dgram is UDP
+import EventEmitter from 'node:events';
 
 class Ssdp extends EventEmitter {
     /**
@@ -45,7 +45,7 @@ class Ssdp extends EventEmitter {
         }
 
         // Prepare the M-SEARCH message
-        const search = new Buffer.from([
+        const search = Buffer.from([
             'M-SEARCH * HTTP/1.1',
             'HOST: 239.255.255.250:1900',
             'MAN: "ssdp:discover"',
@@ -173,4 +173,4 @@ class Ssdp extends EventEmitter {
     }
 }
 
-module.exports = { Ssdp };
+export { Ssdp };

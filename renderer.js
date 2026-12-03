@@ -1,114 +1,18 @@
-const { Console } = require('console');
-const MediaRendererClient = require('upnp-mediarenderer-client');
-const { execFile, spawn } = require('child_process');
-const crypto = require('crypto');
-const http = require('http');
-const https = require('https');
-const net = require('net');
-const os = require('os');
+import './dial.js';
 
-// TODO: Ideally the author will accept the pull request and re-publish. Otherwise tie it to my fork.
-const Ytcr = require('yt-cast-receiver');
-
-// YouTube senders expect the DIAL app state to name the screenId they paired
-// with. The pinned receiver exposes screenId but does not publish it through
-// peer-dial's additionalData hook, so the sender sees a running app without
-// its screenId and treats the app as stopped.
-const YouTubeApp = require('yt-cast-receiver/lib/app');
-if (!Object.getOwnPropertyDescriptor(YouTubeApp.prototype, 'additionalData')) {
-    Object.defineProperty(YouTubeApp.prototype, 'additionalData', {
-        get: function() {
-            console.log(`[${this.screenName}]: DIAL screenId ${this.screenId || '(none)'}`);
-            return this.screenId ? { screenId: this.screenId } : undefined;
-        }
-    });
-}
-
-// The pinned receiver advertises one hard-coded lounge device ID. Give every
-// renderer its own stable UUID, otherwise the YouTube app merges the identities
-// (and the cached names) of renderers running on the same host.
-function deriveLoungeId(seed) {
-    const hash = crypto.createHash('sha1').update(seed).digest('hex');
-    return [
-        hash.slice(0, 8),
-        hash.slice(8, 12),
-        '5' + hash.slice(13, 16),
-        '8' + hash.slice(17, 20),
-        hash.slice(20, 32)
-    ].join('-');
-}
-
-const HOST_UID = deriveLoungeId(os.hostname());
-const getAnnouncementTemplate = YouTubeApp.prototype._getAnnouncementTemplate;
-YouTubeApp.prototype._getAnnouncementTemplate = function() {
-    const template = getAnnouncementTemplate.call(this);
-    template.id = (this.player && this.player.loungeId) || HOST_UID;
-    template.name = this.screenName;
-    console.log(`[${this.screenName}]: Lounge id ${template.id}`);
-    return template;
-};
-
-// The pinned receiver stops the player on every remoteDisconnected command. A
-// phone that locks is dropped from the lounge as an *implicit* disconnect, so
-// playback stops even though the user never stopped casting. A real receiver
-// keeps playing through an implicit disconnect and only stops when the user
-// ends the cast explicitly. The lounge marks the difference in the
-// connectionEventDetails.ui flag of the loungeStatus message (newer
-// yt-cast-receiver versions use the same signal), so record explicit
-// disconnects and ignore everything else.
-function loungeConnectionEvent(data) {
-    if (!data || typeof data.connectionEventDetails !== 'string') return null;
-
-    let details;
-    try {
-        details = JSON.parse(data.connectionEventDetails);
-    } catch (err) {
-        return null;
-    }
-    if (!details || !details.deviceId) return null;
-
-    let devices;
-    try {
-        devices = JSON.parse(data.devices || '[]');
-    } catch (err) {
-        devices = [];
-    }
-
-    return {
-        deviceId: details.deviceId,
-        connected: Array.isArray(devices) && devices.some(device => device && device.id === details.deviceId),
-        explicit: details.ui === 'true'
-    };
-}
-
-const handleCmd = YouTubeApp.prototype._handleCmd;
-YouTubeApp.prototype._handleCmd = async function(cmd) {
-    if (!this.explicitDisconnects) this.explicitDisconnects = new Map();
-
-    if (cmd.name === 'loungeStatus') {
-        const event = loungeConnectionEvent(cmd.data);
-        if (event) {
-            if (event.connected) this.explicitDisconnects.delete(event.deviceId);
-            else this.explicitDisconnects.set(event.deviceId, event.explicit);
-        }
-    } else if (cmd.name === 'remoteDisconnected') {
-        const sender = Array.isArray(cmd.data) ? cmd.data[0] : cmd.data;
-        const senderId = sender && sender.id;
-        const explicit = senderId ? this.explicitDisconnects.get(senderId) : false;
-        if (senderId) this.explicitDisconnects.delete(senderId);
-
-        if (explicit !== true) {
-            // Keep the command bookkeeping of the receiver in sync even though
-            // this command is not passed on to it.
-            const code = parseInt(cmd.code, 10);
-            if (Number.isFinite(code) && code > this.cmdCode) this.cmdCode = code;
-            console.log(`[${this.screenName}]: Sender ${senderId || '(unknown)'} disconnected implicitly, keeping playback`);
-            return;
-        }
-    }
-
-    return handleCmd.call(this, cmd);
-};
+import MediaRendererClient from 'upnp-mediarenderer-client';
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import YouTubeCastReceiver, {
+    Player,
+    RESET_PLAYER_ON_DISCONNECT_POLICIES
+} from 'yt-cast-receiver';
+import { RendererDataStore } from './dataStore.js';
 
 // Use ports 3000, 3001, 3002 etc for successive YTCRs
 const YTCR_BASE_PORT = 3000;
@@ -133,11 +37,16 @@ const MEDIA_URL_SETTLE_ATTEMPTS = 5;
 const MEDIA_URL_SETTLE_DELAY = 500;
 const MEDIA_CONNECT_TIMEOUT = 10000;
 const MEDIA_IDLE_TIMEOUT = 15000;
+const MAX_STREAM_RESUMES = 5;
 
 // googlevideo signs its URLs for the client address that requested them.
 // Resolve the initial URL over IPv4, which is available on every LAN and does
 // not depend on the host's IPv6 routing; the retry path falls back to IPv6.
 const PREFERRED_MEDIA_ADDRESS_FAMILY = 4;
+
+// yt-cast-receiver persists the screen identity per receiver. Keep each
+// renderer's store in its own directory under the user's home directory.
+const DATA_DIR = path.join(os.homedir(), '.upnptube');
 
 /**
  * Convert a dotted IPv4 address to an unsigned 32-bit integer.
@@ -206,14 +115,14 @@ function isLocalAddress(candidate) {
  * rejected the request. The callback gets either an error or a readable
  * upstream response.
  */
-function followMediaRedirects(url, family, hops, redirectsLeft, callback, settleAttemptsLeft = MEDIA_URL_SETTLE_ATTEMPTS, originalUrl = null) {
+function followMediaRedirects(url, family, hops, redirectsLeft, callback, startOffset = 0, settleAttemptsLeft = MEDIA_URL_SETTLE_ATTEMPTS, originalUrl = null) {
     // Redirect targets can point at an edge that rejects the URL outright.
     // Retrying the URL that yt-dlp signed lets the load balancer pick another
     // edge, while still following a target that happens to be usable.
     const retryUrl = originalUrl || url;
 
     const options = {
-        headers: { range: 'bytes=0-' },
+        headers: { range: `bytes=${startOffset}-` },
         timeout: MEDIA_CONNECT_TIMEOUT
     };
 
@@ -253,7 +162,15 @@ function followMediaRedirects(url, family, hops, redirectsLeft, callback, settle
                 return;
             }
 
-            followMediaRedirects(new URL(location, url), family, hops, redirectsLeft - 1, finish, settleAttemptsLeft, retryUrl);
+            followMediaRedirects(new URL(location, url), family, hops, redirectsLeft - 1, finish, startOffset, settleAttemptsLeft, retryUrl);
+            return;
+        }
+
+        // A resume must start at the exact byte offset. A server that ignores
+        // the Range header would replay the whole file into ffmpeg.
+        if (startOffset > 0 && status === 200) {
+            response.resume();
+            finish(new Error(`media server ignored range request (${hops.join(' ')})`));
             return;
         }
 
@@ -270,7 +187,7 @@ function followMediaRedirects(url, family, hops, redirectsLeft, callback, settle
                     settled = true;
 
                     setTimeout(function() {
-                        followMediaRedirects(retryUrl, family, hops, redirectsLeft, callback, settleAttemptsLeft - 1, retryUrl);
+                        followMediaRedirects(retryUrl, family, hops, redirectsLeft, callback, startOffset, settleAttemptsLeft - 1, retryUrl);
                     }, MEDIA_URL_SETTLE_DELAY);
                     return;
                 }
@@ -306,19 +223,18 @@ function followMediaRedirects(url, family, hops, redirectsLeft, callback, settle
  * Class controlling a single upnp media renderer.
  * It implements yt-cast-receiver.Player so that it can receive and translate casts from YouTube.
  */
-class Renderer extends Ytcr.Player {
+class Renderer extends Player {
 
-    constructor(location, index, timeout)
+    constructor(identity, location, index, timeout)
     {
         // Call the Ytcr.Player constructor
         super();
 
         console.log("Creating new renderer: " + location);
+        this.identity = identity;
         this.location = location;
-        this.loungeId = deriveLoungeId(`${os.hostname()}|${location}`);
         this.index = index;
         this.timeout = timeout;
-        this.httpServer = null;
         this.stream = null;
         this.playGeneration = 0;
         this.streamServer = null;
@@ -328,6 +244,10 @@ class Renderer extends Ytcr.Player {
         this.disposed = false;
         this.setupRetryTimer = null;
         this.disposalPromise = null;
+
+        // Each renderer gets its own store so screen identities and cached
+        // settings from one receiver never leak into another.
+        this.dataStore = new RendererDataStore(DATA_DIR, identity);
         this.refresh();
 
         // Instantiate the mediarender client
@@ -358,32 +278,46 @@ class Renderer extends Ytcr.Player {
                 obj.friendlyName = `🔊 ${friendlyName} (${manufacturer} ${modelName})`;
                 console.log(`[${obj.friendlyName}]: New renderer created, timeout ${obj.timeout}`);
 
-                // TODO Select audio or video according to the capabilities of the renderer
-                // obj.client.getSupportedProtocols( function(error, protocols) {
-                //     if(err) {
-                //         console.log(`[${obj.friendlyName}]: getSupportedProtocols error:`);
-                //         console.log(err);
-                //     } else {
-                //         console.log(`[${obj.friendlyName}]: getSupportedProtocols:`);
-                //         console.log(protocols);
-                //     }
-                // });
-
-                // Create a youtube cast receiver
+                // Create a youtube cast receiver. bindToAddresses keeps DIAL on
+                // the interface that can reach this renderer; the YouTube app
+                // polls that address for liveness.
                 const dialAddress = localAddressFor(new URL(obj.location).hostname);
-                const options = {port: YTCR_BASE_PORT + obj.index,
-                                 screenName: obj.friendlyName,
-                                 friendlyName: obj.friendlyName,
-                                 manufacturer: description.manufacturer,
-                                 modelName: description.modelName,
-                                 bindToAddresses: dialAddress ? [dialAddress] : undefined}; 
-                obj.ytcr = Ytcr.instance(obj, options);
-                obj.ytcr.start();
+                const options = {
+                    dial: {
+                        port: YTCR_BASE_PORT + obj.index,
+                        bindToAddresses: dialAddress ? [dialAddress] : undefined
+                    },
+                    device: {
+                        name: obj.friendlyName,
+                        screenName: obj.friendlyName,
+                        brand: manufacturer,
+                        model: modelName
+                    },
+                    dataStore: obj.dataStore,
+                    app: {
+                        // A locked phone disconnects implicitly; keep playing.
+                        resetPlayerOnDisconnectPolicy: RESET_PLAYER_ON_DISCONNECT_POLICIES.ALL_EXPLICITLY_DISCONNECTED
+                    },
+                    logLevel: 'debug'
+                };
+                obj.ytcr = new YouTubeCastReceiver(obj, options);
 
-                obj.ytcr.setDebug(true);
-                obj.ytcr.on('connected', client => {
-                    console.log(`Connected to ${client.name}`);
-                    console.log(`${client}`);
+                obj.ytcr.on('senderConnect', sender => {
+                    obj.dataStore.setActiveTheme(sender.client && sender.client.theme);
+                    console.log(`[${obj.friendlyName}]: Sender connected: ${sender.name}`);
+                });
+                obj.ytcr.on('senderDisconnect', (sender, implicit) => {
+                    console.log(`[${obj.friendlyName}]: Sender disconnected${implicit ? ' (implicit)' : ''}: ${sender.name}`);
+                });
+                obj.ytcr.on('error', err => {
+                    console.log(`[${obj.friendlyName}]: Cast receiver error: ${err.message}`);
+                });
+                obj.ytcr.on('terminate', err => {
+                    console.log(`[${obj.friendlyName}]: Cast receiver terminated: ${err.message}`);
+                });
+
+                obj.ytcr.start().catch(err => {
+                    console.log(`[${obj.friendlyName}]: Failed to start cast receiver: ${err.message}`);
                 });
             });
         };
@@ -529,16 +463,18 @@ class Renderer extends Ytcr.Player {
      * resolve a fresh URL with yt-dlp, switching between IPv4 and IPv6 so a
      * broken or rejected address family does not block playback.
      */
-    openStream(attemptsLeft, callback) {
+    openStream(attemptsLeft, callback, offset = 0) {
         const obj = this;
         const stream = this.stream;
         const started = Date.now();
 
-        console.log(`[${obj.friendlyName}]: Opening upstream ${stream.url.hostname}`);
+        console.log(`[${obj.friendlyName}]: Opening upstream ${stream.url.hostname}` +
+                    (offset ? ` at byte ${offset}` : ''));
 
         followMediaRedirects(stream.url, 0, [], MAX_MEDIA_REDIRECTS, function(err, response) {
             if (!err) {
-                console.log(`[${obj.friendlyName}]: Upstream open after ${Date.now() - started}ms`);
+                console.log(`[${obj.friendlyName}]: Upstream open after ${Date.now() - started}ms` +
+                            (offset ? ` from byte ${offset}` : ''));
                 callback(null, response);
                 return;
             }
@@ -564,10 +500,10 @@ class Renderer extends Ytcr.Player {
                     }
 
                     stream.url = new URL(audioUrl);
-                    obj.openStream(attemptsLeft - 1, callback);
+                    obj.openStream(attemptsLeft - 1, callback, offset);
                 });
             }, MEDIA_RETRY_DELAY);
-        });
+        }, offset);
     }
 
     /**
@@ -625,6 +561,11 @@ class Renderer extends Ytcr.Player {
         let upstream = null;
         let ffmpeg = null;
         let closed = false;
+        let received = 0;
+        let sent = 0;
+        let responseReceived = 0;
+        let resuming = false;
+        let resumesLeft = MAX_STREAM_RESUMES;
 
         // The renderer starts its playback clock when it receives the response
         // headers. Do not wait for the signed URL here: googlevideo answers 403
@@ -647,44 +588,15 @@ class Renderer extends Ytcr.Player {
             console.log(`[${obj.friendlyName}]: Renderer connection error: ${err.message}`);
         });
 
-        const startStream = function(upstreamRes) {
-            if (closed) {
-                upstreamRes.destroy();
-                return;
-            }
+        const startFfmpeg = function() {
+            if (ffmpeg) return;
 
-            upstream = upstreamRes;
             ffmpeg = spawn('ffmpeg', ['-loglevel', 'error', '-i', 'pipe:0', '-c:a', 'copy', '-f', 'adts', 'pipe:1']);
-
-            let received = 0;
-            let sent = 0;
-
-            // A stalled upstream would otherwise look like a working stream
-            // until the renderer decides on its own that playback is over.
-            upstream.setTimeout(MEDIA_IDLE_TIMEOUT, function() {
-                upstream.destroy(new Error(`nothing received for ${MEDIA_IDLE_TIMEOUT}ms`));
-            });
-
-            upstream.on('data', function(chunk) {
-                received += chunk.length;
-            });
-
-            upstream.on('end', function() {
-                const expected = Number(upstream.headers['content-length'] || 0);
-                console.log(`[${obj.friendlyName}]: Upstream ended after ${received} bytes` +
-                            (expected && received < expected ? ` of ${expected} (truncated)` : ''));
-            });
-
-            upstream.on('error', function(err) {
-                console.log(`[${obj.friendlyName}]: Media stream failed after ${received} bytes: ${err.message}`);
-                ffmpeg.stdin.end();
-            });
 
             ffmpeg.stdout.on('data', function(chunk) {
                 sent += chunk.length;
             });
 
-            upstream.pipe(ffmpeg.stdin);
             ffmpeg.stdout.pipe(res);
 
             // Writing to a closed pipe must not crash the process.
@@ -696,7 +608,7 @@ class Renderer extends Ytcr.Player {
 
             ffmpeg.on('error', function(err) {
                 console.log(`[${obj.friendlyName}]: Unable to run ffmpeg: ${err.message}`);
-                upstream.destroy();
+                if (upstream) upstream.destroy();
                 if (!closed) res.end();
             });
 
@@ -706,10 +618,134 @@ class Renderer extends Ytcr.Player {
             });
         };
 
+        const finishStream = function() {
+            if (ffmpeg && !ffmpeg.stdin.destroyed) ffmpeg.stdin.end();
+        };
+
+        function resume(err) {
+            if (closed || obj.stream !== stream) return;
+            if (resuming) return;
+
+            if (resumesLeft <= 0) {
+                console.log(`[${obj.friendlyName}]: Giving up on media stream after ${received} bytes`);
+                finishStream();
+                return;
+            }
+
+            resuming = true;
+            resumesLeft -= 1;
+            const offset = received;
+            console.log(`[${obj.friendlyName}]: Media stream interrupted after ${offset} bytes` +
+                        (err ? `: ${err.message}` : '') + `. Resuming at byte ${offset}...`);
+
+            obj.openStream(MAX_MEDIA_ATTEMPTS, function(resumeErr, next) {
+                resuming = false;
+                if (resumeErr) {
+                    console.log(`[${obj.friendlyName}]: Unable to resume media stream: ${resumeErr.message}`);
+                    finishStream();
+                    return;
+                }
+                attachUpstream(next);
+            }, offset);
+        }
+
+        function attachUpstream(upstreamRes) {
+            if (closed || obj.stream !== stream) {
+                upstreamRes.destroy();
+                return;
+            }
+
+            startFfmpeg();
+            upstream = upstreamRes;
+            const source = upstreamRes;
+            responseReceived = 0;
+
+            const expected = Number(source.headers['content-length'] || 0);
+            let idleTimer = null;
+            let done = false;
+
+            // A stalled upstream would otherwise look like a working stream
+            // until the renderer decides on its own that playback is over.
+            // Backpressure is not a stall: a renderer that has filled its
+            // buffer stops reading, which pauses this upstream. Arm the
+            // watchdog only while the upstream is actually flowing, or a
+            // healthy stream with a few MB buffered is cut after 15s.
+            const armIdle = function() {
+                if (idleTimer) return;
+                idleTimer = setTimeout(function() {
+                    idleTimer = null;
+                    source.destroy(new Error(`nothing received for ${MEDIA_IDLE_TIMEOUT}ms`));
+                }, MEDIA_IDLE_TIMEOUT);
+            };
+            const disarmIdle = function() {
+                if (idleTimer) {
+                    clearTimeout(idleTimer);
+                    idleTimer = null;
+                }
+            };
+            const resetIdle = function() {
+                disarmIdle();
+                armIdle();
+            };
+
+            const onData = function(chunk) {
+                received += chunk.length;
+                responseReceived += chunk.length;
+                resetIdle();
+            };
+            const onError = function(err) {
+                if (done) return;
+                done = true;
+                disarmIdle();
+                console.log(`[${obj.friendlyName}]: Media stream failed after ${received} bytes: ${err.message}`);
+                detach();
+                source.destroy();
+                resume(err);
+            };
+            const onEnd = function() {
+                if (done) return;
+                done = true;
+                disarmIdle();
+
+                const truncated = expected > 0 && responseReceived < expected;
+                console.log(`[${obj.friendlyName}]: Upstream ended after ${responseReceived} bytes` +
+                            (truncated ? ` of ${expected} (truncated)` : ''));
+
+                detach();
+                if (truncated) {
+                    resume();
+                } else {
+                    finishStream();
+                }
+            };
+            const detach = function() {
+                disarmIdle();
+                source.removeListener('data', onData);
+                source.removeListener('pause', disarmIdle);
+                source.removeListener('resume', resetIdle);
+                source.removeListener('end', onEnd);
+                source.removeListener('error', onError);
+                source.removeListener('close', disarmIdle);
+                source.unpipe(ffmpeg.stdin);
+            };
+
+            source.on('data', onData);
+            source.on('pause', disarmIdle);
+            source.on('resume', resetIdle);
+            source.on('end', onEnd);
+            source.on('error', onError);
+            source.on('close', disarmIdle);
+            armIdle();
+
+            // Do not let the pipe end ffmpeg's stdin: a resume feeds the same
+            // demuxer from the next byte.
+            source.pipe(ffmpeg.stdin, { end: false });
+        }
+
         if (stream.upstream) {
             const ready = stream.upstream;
             stream.upstream = null;
-            startStream(ready);
+            attachUpstream(ready);
             return;
         }
 
@@ -720,132 +756,145 @@ class Renderer extends Ytcr.Player {
                 return;
             }
 
-            startStream(upstreamRes);
+            attachUpstream(upstreamRes);
         });
     }
 
     /**
-     * The methods implementing yt-cast-receiver.Player
+     * The methods implementing yt-cast-receiver.Player.
+     *
+     * yt-cast-receiver calls these and handles notifying the sender apps; do
+     * not call notify* methods here.
      */
-    async play(videoId, position = 0) {
+    async doPlay(video, position = 0) {
+        const videoId = video && video.id;
         console.log(`[${this.friendlyName}]: Play ${videoId} at position ${position}s`);
         const obj = this;
         const generation = ++this.playGeneration;
 
-        this.getAudioUrl(videoId, PREFERRED_MEDIA_ADDRESS_FAMILY, function(audioUrl) {
-            // Stop or another play can happen while yt-dlp is resolving.
-            if (generation !== obj.playGeneration) return;
+        const audioUrl = await new Promise(resolve => {
+            obj.getAudioUrl(videoId, PREFERRED_MEDIA_ADDRESS_FAMILY, resolve);
+        });
 
-            if (!audioUrl) {
-                console.log(`[${obj.friendlyName}]: No audio URL`);
-                return;
-            }
+        // Stop or another play can happen while yt-dlp is resolving.
+        if (generation !== obj.playGeneration) return false;
 
-            const url = new URL(audioUrl);
+        if (!audioUrl) {
+            console.log(`[${obj.friendlyName}]: No audio URL`);
+            return false;
+        }
 
-            // Create a URL to give to the renderer, served by our proxy on the
-            // interface that can reach the renderer.
-            const rendererHost = new URL(obj.location).hostname;
-            const proxyHost = localAddressFor(rendererHost);
-            if (!proxyHost) {
-                console.log(`[${obj.friendlyName}]: Unable to determine local address for proxy`);
-                return;
-            }
+        const url = new URL(audioUrl);
 
-            if (obj.stream && obj.stream.upstream) {
-                obj.stream.upstream.destroy();
-            }
+        // Create a URL to give to the renderer, served by our proxy on the
+        // interface that can reach the renderer.
+        const rendererHost = new URL(obj.location).hostname;
+        const proxyHost = localAddressFor(rendererHost);
+        if (!proxyHost) {
+            console.log(`[${obj.friendlyName}]: Unable to determine local address for proxy`);
+            return false;
+        }
 
-            const token = crypto.randomBytes(8).toString('hex');
-            const stream = { token: token, url: url, videoId: videoId };
-            obj.stream = stream;
-            obj.ensureStreamServer();
+        if (obj.stream && obj.stream.upstream) {
+            obj.stream.upstream.destroy();
+        }
 
-            const proxyPort = PROXY_BASE_PORT + obj.index;
-            const rendererUrl = `http://${proxyHost}:${proxyPort}/${token}`;
-            console.log(`[${obj.friendlyName}]: Streaming via ${rendererUrl}`);
+        const token = crypto.randomBytes(8).toString('hex');
+        const stream = { token: token, url: url, videoId: videoId };
+        obj.stream = stream;
+        obj.ensureStreamServer();
 
-            const load = function() {
-                // Load and play the URL on the renderer
-                const options = { autoplay: true,
-                                    contentType: 'audio/aac' };
-                console.log(`[${obj.friendlyName}]: Loading ${rendererUrl}`);
-                obj.client.load(rendererUrl, options, function(err, result) {
-                    if(err) {
-                        console.log(`[${obj.friendlyName}]: Error loading media:`)
-                        console.log(err);
-                        if (stream.upstream) {
-                            stream.upstream.destroy();
-                            stream.upstream = null;
-                        }
-                    }
-                    else {
-                        obj.notifyPlayed();
-                    }
-                });
-            };
+        const proxyPort = PROXY_BASE_PORT + obj.index;
+        const rendererUrl = `http://${proxyHost}:${proxyPort}/${token}`;
+        console.log(`[${obj.friendlyName}]: Streaming via ${rendererUrl}`);
 
-            // Open the media before telling the renderer to play. The soundbar
-            // stops if the URL stays silent for a few seconds, which happens
-            // while googlevideo rejects a freshly signed URL.
-            console.log(`[${obj.friendlyName}]: Preparing media`);
+        // Open the media before telling the renderer to play. The soundbar
+        // stops if the URL stays silent for a few seconds, which happens
+        // while googlevideo rejects a freshly signed URL.
+        console.log(`[${obj.friendlyName}]: Preparing media`);
+        const upstream = await new Promise(resolve => {
             obj.openStream(MAX_MEDIA_ATTEMPTS, function(err, upstreamRes) {
-                if (generation !== obj.playGeneration || obj.stream !== stream) {
-                    if (upstreamRes) upstreamRes.destroy();
-                    return;
-                }
-
                 if (err) {
                     console.log(`[${obj.friendlyName}]: Unable to prepare media: ${err.message}`);
+                    resolve(null);
                 } else {
-                    stream.upstream = upstreamRes;
-                    console.log(`[${obj.friendlyName}]: Media ready`);
+                    resolve(upstreamRes);
                 }
+            });
+        });
 
-                load();
+        if (generation !== obj.playGeneration || obj.stream !== stream) {
+            if (upstream) upstream.destroy();
+            return false;
+        }
+
+        if (upstream) {
+            stream.upstream = upstream;
+            console.log(`[${obj.friendlyName}]: Media ready`);
+        }
+
+        const loaded = await new Promise(resolve => {
+            // Load and play the URL on the renderer
+            const options = { autoplay: true,
+                                contentType: 'audio/aac' };
+            console.log(`[${obj.friendlyName}]: Loading ${rendererUrl}`);
+            obj.client.load(rendererUrl, options, function(err) {
+                if(err) {
+                    console.log(`[${obj.friendlyName}]: Error loading media:`)
+                    console.log(err);
+                    if (stream.upstream) {
+                        stream.upstream.destroy();
+                        stream.upstream = null;
+                    }
+                    resolve(false);
+                }
+                else {
+                    resolve(true);
+                }
+            });
+        });
+
+        return loaded && generation === obj.playGeneration && obj.stream === stream;
+    }
+
+    async doPause() {
+        console.log(`[${this.friendlyName}]: Pause`);
+        const obj = this;
+
+        return new Promise(resolve => {
+            obj.client.pause(function(err) {
+                if (err) {
+                    console.log(`[${obj.friendlyName}]: Pause error:`);
+                    console.log(err);
+                    resolve(false);
+                } else {
+                    console.log(`[${obj.friendlyName}]: Paused`);
+                    resolve(true);
+                }
             });
         });
     }
 
-    async pause() {
-        console.log(`[${this.friendlyName}]: Pause`);
-        const obj = this;
-
-        // Pause the dlna renderer
-        this.client.pause(function(err, result) {
-            if (err) {
-                console.log(`[${obj.friendlyName}]: Pause error:`);
-                console.log(err);
-            } else {
-                console.log(`[${obj.friendlyName}]: Paused`);
-
-                // Notify YouTube that we have paused
-                obj.notifyPaused();
-            }
-        });
-    }
-
-    async resume() {
+    async doResume() {
         console.log(`[${this.friendlyName}]: Resume`);
         const obj = this;
 
-        // Play (=resume) the dlna renderer
-        this.client.play(function(err, result) {
-            if (err) {
-                console.log(`[${obj.friendlyName}]: Resume error:`);
-                console.log(err);
-            } else {
-                console.log(`[${obj.friendlyName}]: Resumed`);
-
-                // Notify YouTube that we have resumed
-                obj.notifyResumed();
-            }
+        return new Promise(resolve => {
+            obj.client.play(function(err) {
+                if (err) {
+                    console.log(`[${obj.friendlyName}]: Resume error:`);
+                    console.log(err);
+                    resolve(false);
+                } else {
+                    console.log(`[${obj.friendlyName}]: Resumed`);
+                    resolve(true);
+                }
+            });
         });
     }
 
-    async stop() {
+    async doStop() {
         console.log(`[${this.friendlyName}]: Stop`);
-        const obj = this;
 
         if (this.stream && this.stream.upstream) {
             this.stream.upstream.destroy();
@@ -854,96 +903,104 @@ class Renderer extends Ytcr.Player {
         this.stream = null;
         this.playGeneration += 1;
 
-        // Stop the dlna renderer
-        this.client.stop(function(err, result) {
-            if (err) {
-                console.log(`[${obj.friendlyName}]: Stop error:`);
-                console.log(err);
-            } else {
-                console.log(`[${obj.friendlyName}]: Stopped`);
-
-                // Notify YouTube that we have stopped
-                obj.notifyStopped();
-            }
+        const obj = this;
+        return new Promise(resolve => {
+            obj.client.stop(function(err) {
+                if (err) {
+                    console.log(`[${obj.friendlyName}]: Stop error:`);
+                    console.log(err);
+                    resolve(false);
+                } else {
+                    console.log(`[${obj.friendlyName}]: Stopped`);
+                    resolve(true);
+                }
+            });
         });
     }
 
-    async seek(position, statusBeforeSeek) {
-        console.log(`[${this.friendlyName}]: Seek to ${position}s, statusBeforeSeek ${statusBeforeSeek}`);
+    async doSeek(position) {
+        console.log(`[${this.friendlyName}]: Seek to ${position}s`);
         const obj = this;
 
-        // Tell the dlna renderer to seek
-        this.client.seek(position, function(err, result) {
-            if (err) {
-                console.log(`[${obj.friendlyName}]: Seek error:`);
-                console.log(err);
-            } else {
-                console.log(`[${obj.friendlyName}]: Seeked`);
-
-                // Notify YouTube that we have seeked
-                obj.notifySeeked(statusBeforeSeek);
-            }
+        return new Promise(resolve => {
+            obj.client.seek(position, function(err) {
+                if (err) {
+                    console.log(`[${obj.friendlyName}]: Seek error:`);
+                    console.log(err);
+                    resolve(false);
+                } else {
+                    console.log(`[${obj.friendlyName}]: Seeked`);
+                    resolve(true);
+                }
+            });
         });
     }
 
-    async getVolume() {
+    async doGetVolume() {
         console.log(`[${this.friendlyName}]: getVolume`);
         const obj = this;
 
-        return new Promise(function(resolve) {
+        return new Promise(resolve => {
             obj.client.getVolume(function(err, result) {
                 if(err) {
                     console.log(`[${obj.friendlyName}]: getVolume error, using last known volume ${obj.volume}:`);
                     console.log(err);
-                    resolve(obj.volume === null ? 0 : obj.volume);
+                    resolve({ level: obj.volume === null ? 0 : obj.volume, muted: false });
                 } else {
-                    obj.volume = result;
-                    console.log(`[${obj.friendlyName}]: getVolume ${result}`);
-                    resolve(result);
+                    const level = Number(result);
+                    obj.volume = Number.isFinite(level) ? level : 0;
+                    console.log(`[${obj.friendlyName}]: getVolume ${obj.volume}`);
+                    resolve({ level: obj.volume, muted: false });
                 }
             })
         });
     }
 
-    async setVolume(volume) {
-        console.log(`[${this.friendlyName}]: setVolume to ${volume}`);
+    async doSetVolume(volume) {
+        const requested = volume ? Number(volume.level) : 0;
+        const level = Number.isFinite(requested) ? requested : 0;
+        console.log(`[${this.friendlyName}]: setVolume to ${level}`);
         const obj = this;
 
-        // Set the volume on the dlna renderer
-        this.client.setVolume(volume, function(err, result) {
-            if (err) {
-                console.log(`[${obj.friendlyName}]: setVolume error:`);
-                console.log(err);
-            } else {
-                console.log(`[${obj.friendlyName}]: Volume set`);
-
-                // Notify YouTube that we have stopped
-                obj.notifyVolumeChanged();
-            }
+        // upnp-mediarenderer-client has no mute control, so the muted flag is
+        // not propagated; the device keeps its volume level.
+        return new Promise(resolve => {
+            obj.client.setVolume(level, function(err) {
+                if (err) {
+                    console.log(`[${obj.friendlyName}]: setVolume error:`);
+                    console.log(err);
+                    resolve(false);
+                } else {
+                    obj.volume = level;
+                    console.log(`[${obj.friendlyName}]: Volume set`);
+                    resolve(true);
+                }
+            });
         });
     }
 
-    async getPosition() {
+    async doGetPosition() {
         console.log(`[${this.friendlyName}]: getPosition`);
 
         const obj = this;
 
-        return new Promise(function(resolve) {
+        return new Promise(resolve => {
             obj.client.getPosition(function(err, result) {
                 if(err) {
                     console.log(`[${obj.friendlyName}]: getPosition error, using last known position ${obj.position}:`);
                     console.log(err);
                     resolve(obj.position);
                 } else {
-                    obj.position = result;
-                    console.log(`[${obj.friendlyName}]: getPosition ${result}`);
-                    resolve(result);
+                    const position = Number(result);
+                    if (Number.isFinite(position)) obj.position = position;
+                    console.log(`[${obj.friendlyName}]: getPosition ${obj.position}`);
+                    resolve(obj.position);
                 }
             })
         });
     }
 
-    async getDuration() {
+    async doGetDuration() {
         console.log(`[${this.friendlyName}]: getDuration`);
 
         // The renderer reports duration 0 because the proxy stream has no
@@ -960,21 +1017,21 @@ class Renderer extends Ytcr.Player {
 
         const obj = this;
 
-        return new Promise(function(resolve) {
+        return new Promise(resolve => {
             obj.client.getDuration(function(err, result) {
                 if(err) {
                     console.log(`[${obj.friendlyName}]: getDuration error, using last known duration ${obj.duration}:`);
                     console.log(err);
                     resolve(obj.duration);
                 } else {
-                    obj.duration = result;
-                    console.log(`[${obj.friendlyName}]: getDuration ${result}`);
-                    resolve(result);
+                    const duration = Number(result);
+                    if (Number.isFinite(duration)) obj.duration = duration;
+                    console.log(`[${obj.friendlyName}]: getDuration ${obj.duration}`);
+                    resolve(obj.duration);
                 }
             })
         });
     }
 }
 
-// TODO Work out how to export only the things we want to export
-module.exports = { Renderer };
+export { Renderer };

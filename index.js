@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 
+import crypto from 'node:crypto';
+import { Renderer } from './renderer.js';
+import { Ssdp } from './ssdp.js';
+
 // Configuration
 const DISCOVERY_PERIOD = 600; // Re-scan for upnp devices every 10m
 const PRUNE_PERIOD = 60;    // Check for stale renderers every 60s
@@ -13,12 +17,8 @@ const CONFIGURED_STALE_TIMEOUT = Number.POSITIVE_INFINITY; // EXTRA_RENDERERS ar
 const RENDERER_INDEX_MIN = 50;
 const RENDERER_INDEX_MAX = 99;
 
-const crypto = require('crypto');
-const Renderer = require("./renderer").Renderer;
-
 // Create the SSDP client
-const Ssdp = require('./ssdp');
-const ssdp = new Ssdp.Ssdp();
+const ssdp = new Ssdp();
 
 // The list of upnp renderers
 const renderers = new Map();
@@ -173,7 +173,7 @@ function add_or_update_renderer(values) {
         renderer.refresh(timeout);
     } else {
         // We did not find a renderer with this identity, so create one
-        const renderer = new Renderer(location, allocateRendererIndex(identity), timeout);
+        const renderer = new Renderer(identity, location, allocateRendererIndex(identity), timeout);
         renderers.set(identity, renderer);
 
     }
@@ -207,7 +207,7 @@ function add_configured_renderers() {
         if (renderers.has(identity) || find_renderer_by_location(location)) continue;
 
         console.log("Adding configured renderer: " + location);
-        const renderer = new Renderer(location, allocateRendererIndex(identity), CONFIGURED_STALE_TIMEOUT);
+        const renderer = new Renderer(identity, location, allocateRendererIndex(identity), CONFIGURED_STALE_TIMEOUT);
         renderers.set(identity, renderer);
     }
 }
